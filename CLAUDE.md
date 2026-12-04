@@ -14,16 +14,21 @@ agents cannot: UI checks (`verify-ui` skill), merges (via the `integrator`), clo
 pushing and deploying. **Implementers** (`implementer`, `isolation: worktree`) work in
 `.claude/worktrees/<name>` on branch `worktree-<name>`; they never push, deploy, bump versions,
 close beads or start the app. The **integrator** merges worktree branches into `main` one
-by one, runs `scripts/dev/check.sh` after each, and cleans up. The **reviewer** is read-only.
+by one, runs `scripts/dev/check.sh` after each, and cleans up. The **reviewer** is read-only and
+reviews each branch in its worktree **before** it is merged.
 
 **Flow.** owner asks -> `/opsx:propose` (proposal, specs, design, then an epic and beads incl. one
-`owner-check`) -> `/implement-epic` -> orchestrator verifies the UI in the main checkout and closes
+`owner-check`) -> `/implement-epic` (implement, review each branch, fix its blocker/major findings in the
+same worktree, merge only clean branches) -> orchestrator verifies the UI in the main checkout and closes
 beads -> `scripts/dev/clean-worktrees.sh` -> owner-check -> push/deploy (orchestrator, only when the
 owner asks) -> `/opsx:archive`.
 
 **Running an epic** (orchestrator only): the Workflow tool with
-`{name: "implement-epic", args: {epic: "<bead id>"}}` (optional `maxGroups`, default 4,
-and `dryRun`). Start with `dryRun: true`; the first real run should be an epic of at most three beads.
+`{name: "implement-epic", args: {epic: "<bead id>"}}` (optional `maxGroups`, default 4;
+`maxFixRounds`, default 2; and `dryRun`). Each finished branch is reviewed before merging; a
+`blocker` or `major` finding goes back to a fixer working in that same worktree, and a branch still
+blocked after `maxFixRounds` is NOT merged (its worktree is kept and reported). Only when more than
+one branch merges does a last review look at how they interact. Start with `dryRun: true`; the first real run should be an epic of at most three beads.
 It never closes beads and skips `owner-check` beads. A workflow file created after the session
 started is not found by name: use `scriptPath: ".claude/workflows/implement-epic.js"` or restart.
 

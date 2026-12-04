@@ -1,12 +1,13 @@
 export const meta = {
   name: 'implement-epic',
-  description: 'Implements the ready beads of an epic: plan groups, one worktree agent per group, sequential integration with the check command, read-only review. Never closes beads.',
-  whenToUse: 'An OpenSpec change has an epic with ready beads. Try dryRun first, and an epic of at most three beads the first time. Args: {epic, maxGroups?, dryRun?}.',
+  description: 'Implements the ready beads of an epic: plan groups, one worktree agent per group, review each branch BEFORE merging (blockers fixed in the worktree), sequential integration of clean branches with the check command. Never closes beads.',
+  whenToUse: 'An OpenSpec change has an epic with ready beads. Try dryRun first, and an epic of at most three beads the first time. Args: {epic, maxGroups?, maxFixRounds?, dryRun?}.',
   phases: [
     { title: 'Plan', detail: 'Read ready beads, group by files, claim them' },
     { title: 'Implement', detail: 'One worktree agent per group, in parallel' },
+    { title: 'Review branches', detail: 'Read-only review of each worktree before merging; blocker/major findings fixed in the same worktree' },
     { title: 'Integrate', detail: 'Merge branches one by one, the check command after each, cleanup' },
-    { title: 'Review', detail: 'Read-only review of the merged diff against acceptance and spec' },
+    { title: 'Review merged', detail: 'Only when more than one branch merged: how the branches interact' },
   ],
 }
 
@@ -28,6 +29,8 @@ const epic = args && args.epic
 if (!epic) throw new Error('implement-epic needs args.epic (a bead id)')
 const maxGroups = (args && args.maxGroups) || 4
 const dryRun = !!(args && args.dryRun)
+const maxFixRounds = (args && Number.isInteger(args.maxFixRounds)) ? args.maxFixRounds : 2
+const BLOCKING = ['blocker', 'major']
 
 const str = { type: 'string' }
 const strs = { type: 'array', items: str }
@@ -42,8 +45,8 @@ const planSchema = {
       type: 'array',
       items: {
         type: 'object',
-        properties: { name: str, agentType: str, beadIds: strs, paths: strs, brief: str },
-        required: ['name', 'agentType', 'beadIds', 'paths', 'brief'],
+        properties: { name: str, agentType: str, beadIds: strs, paths: strs, brief: str, acceptance: { type: 'array', items: str, description: 'one entry per bead: "<id>: <its acceptance criteria, verbatim>"' } },
+        required: ['name', 'agentType', 'beadIds', 'paths', 'brief', 'acceptance'],
       },
     },
     skipped: { type: 'array', items: reasoned },
@@ -56,13 +59,14 @@ const implSchema = {
   type: 'object',
   properties: {
     branch: { type: 'string', description: 'output of git rev-parse --abbrev-ref HEAD' },
+    worktree: { type: 'string', description: 'ABSOLUTE path of the worktree: output of git rev-parse --show-toplevel' },
     commit: str,
     filesChanged: strs,
     checks: { type: 'string', description: 'which checks ran and their result' },
     done: { type: 'boolean', description: 'true only if every bead acceptance is met and checks are green' },
     notes: str,
   },
-  required: ['branch', 'commit', 'filesChanged', 'checks', 'done', 'notes'],
+  required: ['branch', 'worktree', 'commit', 'filesChanged', 'checks', 'done', 'notes'],
 }
 
 const integrateSchema = {
@@ -109,7 +113,7 @@ const plan = await agent(
 4. Pick each group's agentType from .claude/agents (${IMPLEMENTER_TYPES}). Pick the one that fits the paths.
 5. Exclude beads labelled owner-check, and beads whose acceptance needs the owner or the running GUI (${GUI_HINT}). List them in "skipped" with a reason.
 6. At most ${maxGroups} groups. Beads of groups beyond the cap go in "leftOut" with a reason; never drop one silently.
-7. "brief": two or three lines of what the group must do, naming the design/spec points that matter.
+7. "brief": two or three lines of what the group must do, naming the design/spec points that matter. "acceptance": for each bead of the group, "<id>: <acceptance criteria copied verbatim from bd show>" (the reviewers cannot run bd).
 8. ${dryRun ? 'This is a dry run: do NOT claim any bead.' : 'Claim every bead of the chosen groups: `bd update <id> --claim`. Do not claim skipped or left-out beads.'}
 Never close beads.`,
   { phase: 'Plan', label: 'plan', schema: planSchema },
@@ -136,24 +140,60 @@ const impl = await parallel(groups.map(g => () => agent(
   `You own group "${g.name}" of epic ${epic}. Beads: ${g.beadIds.join(', ')}. Read each with \`bd show <id>\`: its acceptance criteria are what you must meet. The OpenSpec change is ${plan.changeDir} (design.md, specs/). Beads are already claimed; do NOT claim, close or edit them.
 What to do: ${g.brief}
 You own these paths: ${g.paths.join(', ')}. Do not edit files outside them, nor other groups' paths (${groups.filter(o => o !== g).flatMap(o => o.paths).join(', ') || 'none'}); if you need a change there, stop and say so in notes.
-Do the beads in order. Run scripts/dev/worktree-setup.sh first. House rules: work test-first (failing test, then make it pass), run targeted tests (${FAST_CHECK_HINT}), make sure the SubagentStop gate would pass, do not start the app, do not push, do not deploy, do not touch ${MAIN_BRANCH}. Commit on your worktree branch (message references the bead ids), then report the branch from \`git rev-parse --abbrev-ref HEAD\`, the commit, the files changed, the checks you ran, and done=true only if every acceptance criterion is met.`,
+Do the beads in order. Run scripts/dev/worktree-setup.sh first. House rules: work test-first (failing test, then make it pass), run targeted tests (${FAST_CHECK_HINT}), make sure the SubagentStop gate would pass, do not start the app, do not push, do not deploy, do not touch ${MAIN_BRANCH}. Commit on your worktree branch (message references the bead ids), then report the branch from \`git rev-parse --abbrev-ref HEAD\`, the worktree from \`git rev-parse --show-toplevel\`, the commit, the files changed, the checks you ran, and done=true only if every acceptance criterion is met.`,
   { agentType: g.agentType, isolation: 'worktree', phase: 'Implement', label: g.name, schema: implSchema },
 )))
 
-const results = groups.map((g, i) => ({ group: g.name, beadIds: g.beadIds, result: impl[i] }))
-const ready = results.filter(r => r.result && r.result.done && r.result.branch)
-results.filter(r => !ready.includes(r)).forEach(r =>
+const results = groups.map((g, i) => ({ group: g.name, agentType: g.agentType, beadIds: g.beadIds, result: impl[i] }))
+const finished = results.filter(r => r.result && r.result.done && r.result.branch && r.result.worktree)
+results.filter(r => !finished.includes(r)).forEach(r =>
   log(`Not integrated: ${r.group} (${r.result ? 'done=false: ' + r.result.notes : 'agent returned null'})`))
 
+// ---- Review branches --------------------------------------------------
+// Each branch is reviewed in its worktree BEFORE it reaches main; blocker/major findings go back to an agent
+// working in that same worktree. Groups are independent, so their review/fix loops run in parallel.
+phase('Review branches')
+const groupOf = r => groups.find(g => g.name === r.group)
+const briefOf = r => groupOf(r).brief
+const reviewBranch = (r, round) => agent(
+  `Review branch ${r.result.branch} of ${REPO} (group "${r.group}", epic ${epic}, change "${plan.change}") BEFORE it is merged. It is checked out at ${r.result.worktree}. You can only read files (no git, no shell): read the changed files there, by absolute path: ${r.result.filesChanged.map(f => r.result.worktree + '/' + f).join(', ')}.
+Judge them against (a) the acceptance criteria of beads ${r.beadIds.join(', ')} (below, copied from bd) and (b) ${plan.changeDir}/specs and design.md. Severity matters: "blocker" or "major" stops this branch from being merged until it is fixed, so use them only for real defects (wrong behaviour, a test that asserts the bug, a security hole, a missed acceptance criterion), not for style. Report findings with severity, file (relative to the worktree), line, and for each bead whether its acceptance is met and why; "met: false" if you cannot confirm it from the code.
+Acceptance:\n${groupOf(r).acceptance.join('\n')}\nBrief: ${briefOf(r)}${round > 1 ? `\nThis is review round ${round}: a fix was just committed; check that the earlier findings are really fixed.` : ''}`,
+  { agentType: REVIEWER_TYPE, phase: 'Review branches', label: `review:${r.group}#${round}`, schema: reviewSchema },
+)
+const fixBranch = (r, findings, round) => agent(
+  `Fix review findings on branch ${r.result.branch} of ${REPO} (group "${r.group}", beads ${r.beadIds.join(', ')}). Work ONLY in the existing worktree ${r.result.worktree}: \`cd ${r.result.worktree}\` before every command, check \`git rev-parse --abbrev-ref HEAD\` says ${r.result.branch}, and never edit or commit in the main checkout. Run scripts/dev/worktree-setup.sh there first.
+Findings to fix (blocker/major):
+${findings.map(f => `- [${f.severity}] ${f.file}:${f.line} ${f.summary}`).join('\n')}
+If a finding is wrong, do not "fix" it: explain why in notes. Work test-first, then run \`scripts/dev/check.sh\` in the worktree (the SubagentStop gate does NOT run for you, because you are not inside the worktree from the start), commit on ${r.result.branch} (message references the bead ids and "review fix ${round}"), and report like an implementer: branch, worktree, commit, ALL files changed on the branch so far, checks run, done=true only if every finding is fixed or rebutted and the check is green. Do not push, deploy, or touch beads.`,
+  // Default workflow agent on purpose: the implementer type declares isolation: worktree, which would put the fix in a NEW worktree off main.
+  { phase: 'Review branches', label: `fix:${r.group}#${round}`, schema: implSchema },
+)
+const reviewed = await parallel(finished.map(r0 => async () => {
+  let r = r0
+  for (let round = 1; ; round++) {
+    const verdict = await reviewBranch(r, round)
+    if (!verdict) return { ...r, branchReview: null, blockedBy: 'reviewer returned null' }
+    const blocking = verdict.findings.filter(f => BLOCKING.includes(f.severity))
+    if (!blocking.length) return { ...r, branchReview: verdict, blockedBy: null }
+    if (round > maxFixRounds) return { ...r, branchReview: verdict, blockedBy: `${blocking.length} blocker/major finding(s) left after ${maxFixRounds} fix round(s)` }
+    const fix = await fixBranch(r, blocking, round)
+    if (!fix || !fix.done) return { ...r, branchReview: verdict, blockedBy: `fix round ${round} did not finish: ${fix ? fix.notes : 'agent returned null'}` }
+    r = { ...r, result: { ...r.result, commit: fix.commit, filesChanged: [...new Set([...r.result.filesChanged, ...fix.filesChanged])], checks: fix.checks } }
+  }
+}))
+const ready = reviewed.filter(r => r && !r.blockedBy)
+reviewed.filter(r => r && r.blockedBy).forEach(r => log(`Not integrated: ${r.group} (${r.blockedBy})`))
+
 // ---- Integrate --------------------------------------------------------
-// Barrier by design (no pipeline): the integrator needs every finished branch to merge them in one sequence on main.
+// Barrier by design (no pipeline): the integrator needs every clean branch to merge them in one sequence on main.
 phase('Integrate')
 let integration = null
 if (ready.length === 0) {
-  log('No finished branches; skipping Integrate and Review.')
+  log('No clean branches; skipping Integrate.')
 } else {
   integration = await agent(
-    `Merge these finished branches into ${MAIN_BRANCH} in the main checkout of ${REPO}, in this order: ${ready.map(r => r.result.branch).join(', ')}.
+    `Merge these reviewed branches into ${MAIN_BRANCH} in the main checkout of ${REPO}, in this order: ${ready.map(r => r.result.branch).join(', ')}.
 Follow your procedure: git status clean on ${MAIN_BRANCH} first, \`git merge --no-ff\` one by one, \`${CHECK_CMD}\` after each merge, fix only merge breakage, stop at the first failure you cannot fix and report it in "failed" (with the remaining branches, unmerged). Then run scripts/dev/clean-worktrees.sh and report the space freed in GB.
 Return mergeRange (${MAIN_BRANCH}'s commit before your first merge .. HEAD) and changedFiles. Do NOT push, tag, bump versions or release. Do not touch beads.`,
     { agentType: INTEGRATOR_TYPE, phase: 'Integrate', label: 'integrate', schema: integrateSchema },
@@ -161,24 +201,25 @@ Return mergeRange (${MAIN_BRANCH}'s commit before your first merge .. HEAD) and 
   if (!integration) log('Integrator returned null')
 }
 
-// ---- Review -----------------------------------------------------------
-phase('Review')
+// ---- Review merged ----------------------------------------------------
+// Each branch was already judged on its own; what only the merged result shows is how branches interact.
+phase('Review merged')
 let review = null
-if (integration && integration.merged.length > 0) {
-  const beadIds = ready.flatMap(r => r.beadIds)
+if (integration && integration.merged.length > 1) {
   review = await agent(
-    `Review what was merged into ${MAIN_BRANCH} of ${REPO} for epic ${epic} (change "${plan.change}"). Merge range: ${integration.mergeRange}. Files changed: ${integration.changedFiles.join(', ')}. You can only read files (no git, no shell): read these files as they are on ${MAIN_BRANCH} (paths relative to the main checkout).
-Judge them against (a) the acceptance criteria of beads ${beadIds.join(', ')} (read them in the bead text below or in ${plan.changeDir}/beads.md) and (b) ${plan.changeDir}/specs and design.md. Report findings with severity, file, line, and for each bead whether its acceptance is met and why. Say "met: false" if you cannot confirm it from the code.
-${ready.map(r => `Group ${r.group} (${r.result.branch}), beads ${r.beadIds.join(', ')}: ${groups.find(g => g.name === r.group).brief}`).join('\n')}`,
-    { agentType: REVIEWER_TYPE, phase: 'Review', label: 'review', schema: reviewSchema },
+    `Several reviewed branches were just merged into ${MAIN_BRANCH} of ${REPO} for epic ${epic} (change "${plan.change}"). Merge range: ${integration.mergeRange}. Files changed: ${integration.changedFiles.join(', ')}. You can only read files (no git, no shell): read them as they are on ${MAIN_BRANCH} (paths relative to the main checkout).
+Each branch was reviewed on its own before merging, so do NOT redo that. Look only for what the combination breaks: two groups changing the same contract differently, a caller one branch changed and another still uses the old way, duplicated helpers, conflicting tests, specs (${plan.changeDir}) satisfied by each branch but not by the whole. Report findings with severity, file, line; acceptanceMet may be empty.
+${ready.map(r => `Group ${r.group} (${r.result.branch}), beads ${r.beadIds.join(', ')}: ${briefOf(r)}`).join('\n')}`,
+    { agentType: REVIEWER_TYPE, phase: 'Review merged', label: 'review:merged', schema: reviewSchema },
   )
-  if (!review) log('Reviewer returned null')
+  if (!review) log('Merged-result reviewer returned null')
 } else {
-  log('Nothing merged; skipping Review.')
+  log(integration && integration.merged.length === 1 ? 'One branch merged: its branch review stands; no merged review.' : 'Nothing merged; skipping the merged review.')
 }
 
 // ---- Report -----------------------------------------------------------
 const mergedBranches = integration ? integration.merged : []
+const mergedBlocking = review ? review.findings.filter(f => BLOCKING.includes(f.severity)) : []
 const green = !!(integration && integration.checkPassed)
 const closable = []
 const needChecks = []
@@ -186,9 +227,10 @@ for (const r of ready) {
   const merged = mergedBranches.some(m => m.includes(r.result.branch))
   const touchesUi = !!UI_PATH_RE && r.result.filesChanged.some(f => UI_PATH_RE.test(f))
   for (const id of r.beadIds) {
-    const a = review && review.acceptanceMet.find(x => x.beadId === id)
+    const a = r.branchReview && r.branchReview.acceptanceMet.find(x => x.beadId === id)
     if (!merged) needChecks.push({ beadId: id, why: 'not merged' })
     else if (!green) needChecks.push({ beadId: id, why: 'the check command not green on main' })
+    else if (mergedBlocking.length) needChecks.push({ beadId: id, why: `merged review: ${mergedBlocking.length} blocker/major finding(s) across branches` })
     else if (!a || !a.met) needChecks.push({ beadId: id, why: a ? 'review: acceptance not met: ' + a.why : 'no review verdict' })
     else if (touchesUi) needChecks.push({ beadId: id, why: 'UI change: orchestrator verifies in main with the verify-ui skill before closing' })
     else closable.push(id)
@@ -198,8 +240,9 @@ for (const r of ready) {
 return {
   plan,
   groups: results,
+  branchReviews: reviewed.filter(Boolean).map(r => ({ group: r.group, branch: r.result.branch, blockedBy: r.blockedBy, review: r.branchReview })),
   integration,
-  review,
+  mergedReview: review,
   skipped: plan.skipped,
   leftOut,
   nextSteps: {
@@ -207,6 +250,8 @@ return {
     closableAfterReadingReview: closable,
     needChecks,
     ownerOrGuiBeads: plan.skipped.map(s => s.beadId),
-    unmerged: results.filter(r => !ready.includes(r)).map(r => r.group).concat(integration ? integration.failed.map(f => f.branch) : []),
+    unmerged: results.filter(r => !finished.includes(r)).map(r => r.group)
+      .concat(reviewed.filter(r => r && r.blockedBy).map(r => `${r.group}: ${r.blockedBy} (worktree kept: ${r.result.worktree})`))
+      .concat(integration ? integration.failed.map(f => f.branch) : []),
   },
 }
