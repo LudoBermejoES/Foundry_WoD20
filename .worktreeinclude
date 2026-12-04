@@ -1,0 +1,3 @@
+# Local, git-ignored files Claude Code copies into each agent worktree (gitignore syntax).
+.env
+.env.*

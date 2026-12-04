@@ -1,0 +1,4 @@
+
+# Agent workflow (scripts/agent-workflow in the wod20 root)
+.claude/worktrees/
+.claude/settings.local.json
